@@ -63,14 +63,14 @@ type App struct {
 	window fyne.Window
 	bridge *bridge.Bridge
 
-	portSelect  *widget.Select
-	bridgeLabel *widget.Label
-	linkBtn     *widget.Button
-	connectBtn  *widget.Button
-	statusDot   *canvas.Circle
-	statusText  *canvas.Text
-	rxDot       *canvas.Circle
-	errorLabel  *widget.Label
+	portSelect *widget.Select
+	nameLabel  *widget.Label
+	signInBtn  *widget.Button
+	connectBtn *widget.Button
+	statusDot  *canvas.Circle
+	statusText *canvas.Text
+	rxDot      *canvas.Circle
+	errorLabel *widget.Label
 
 	// The bridge this app reports as.
 	bridgeID   string
@@ -134,12 +134,15 @@ func (a *App) build() {
 	refresh := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() { a.refreshPorts() })
 	refresh.Importance = widget.MediumImportance
 
-	a.bridgeLabel = widget.NewLabel("")
-	a.bridgeLabel.Wrapping = fyne.TextWrapWord
+	a.nameLabel = widget.NewLabel("")
+	a.nameLabel.Alignment = fyne.TextAlignCenter
+	a.nameLabel.Importance = widget.LowImportance
+	a.nameLabel.Truncation = fyne.TextTruncateEllipsis
 
-	a.linkBtn = widget.NewButton("", a.toggleSignIn)
+	a.signInBtn = widget.NewButton("Sign in", a.startLink)
+	a.signInBtn.Importance = widget.HighImportance
 
-	a.connectBtn = widget.NewButton("Connect Bridge", a.toggle)
+	a.connectBtn = widget.NewButton("Start Bridge", a.toggle)
 	a.connectBtn.SetIcon(theme.LoginIcon())
 	a.connectBtn.Importance = widget.HighImportance
 
@@ -168,9 +171,7 @@ func (a *App) build() {
 		widget.NewLabelWithStyle("SERIAL PORT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, nil, refresh, a.portSelect),
 		gap,
-		widget.NewLabelWithStyle("BRIDGE", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		a.bridgeLabel,
-		a.linkBtn,
+		a.signInBtn,
 	)
 
 	settings := widget.NewButtonWithIcon("", theme.SettingsIcon(), a.showSettings)
@@ -179,6 +180,7 @@ func (a *App) build() {
 	a.window.SetContent(container.NewVBox(
 		container.NewPadded(logo),
 		container.NewPadded(container.NewBorder(nil, nil, nil, settings, statusRow)),
+		a.nameLabel,
 		container.NewPadded(widget.NewSeparator()),
 		container.NewPadded(widget.NewCard("Configuration", "", form)),
 		container.NewPadded(errorBox),
@@ -388,11 +390,11 @@ func (a *App) setState(s state) {
 	a.statusText.Refresh()
 
 	if s == connected || s == connecting || s == reconnecting {
-		a.connectBtn.SetText("Disconnect Bridge")
+		a.connectBtn.SetText("Stop Bridge")
 		a.connectBtn.SetIcon(theme.LogoutIcon())
 		a.connectBtn.Importance = widget.LowImportance
 	} else {
-		a.connectBtn.SetText("Connect Bridge")
+		a.connectBtn.SetText("Start Bridge")
 		a.connectBtn.SetIcon(theme.LoginIcon())
 		a.connectBtn.Importance = widget.HighImportance
 	}
@@ -417,7 +419,7 @@ func (a *App) formatConnectionError(err error) string {
 
 	// MQTT duplicate connection (EOF means another bridge with same ID is connected)
 	if contains(errMsg, "EOF") {
-		return "Another app is already connected to this bridge. Disconnect it first."
+		return "Another app is using this bridge. Stop it first."
 	}
 
 	// Serial port errors
@@ -445,7 +447,7 @@ func (a *App) formatConnectionError(err error) string {
 		return "Connection timeout. Check your internet connection."
 	}
 	if unauthorized(err) {
-		return "ScoreScrape didn't accept this bridge. Try signing out and in again."
+		return "ScoreScrape rejected this bridge. Try signing out and back in."
 	}
 
 	// Generic fallback
