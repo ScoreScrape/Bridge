@@ -175,11 +175,11 @@ jobs:
           Then open the app normally. You only need to do this once.
 
           ### Changes
-          COMMITS_PLACEHOLDER
           EOF
 
           sed -i "s/VERSION_PLACEHOLDER/$VERSION/" release-notes.md
-          sed -i "s|COMMITS_PLACEHOLDER|$COMMITS|" release-notes.md
+          # Appended, not substituted: sed can't take a replacement that spans lines.
+          echo "$COMMITS" >> release-notes.md
 
       - uses: softprops/action-gh-release@v1
         with:
