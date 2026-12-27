@@ -49,39 +49,20 @@ func (a *App) running() bool {
 	return a.state == connected || a.state == connecting || a.state == reconnecting
 }
 
-// refreshBridge shows who is signed in. Signing out is off while connected,
-// because the bridge is the connection's identity.
+// refreshBridge shows the bridge's name when signed in, and the Sign in button when not.
 func (a *App) refreshBridge() {
 	id, name := a.linkedBridge()
-	switch {
-	case id == "":
-		a.bridgeLabel.SetText("Not signed in")
-		a.linkBtn.SetText("Sign in")
-		a.linkBtn.Importance = widget.HighImportance
-	case name != "":
-		a.bridgeLabel.SetText(name)
-		a.linkBtn.SetText("Sign out")
-		a.linkBtn.Importance = widget.MediumImportance
-	default:
-		a.bridgeLabel.SetText("Your bridge")
-		a.linkBtn.SetText("Sign out")
-		a.linkBtn.Importance = widget.MediumImportance
-	}
-	if id != "" && a.running() {
-		a.linkBtn.Disable()
-	} else {
-		a.linkBtn.Enable()
-	}
-	a.linkBtn.Refresh()
-}
-
-func (a *App) toggleSignIn() {
-	if id, _ := a.linkedBridge(); id != "" {
-		a.setBridge("", "")
-		a.clearError()
+	if id == "" {
+		a.nameLabel.Hide()
+		a.signInBtn.Show()
 		return
 	}
-	a.startLink()
+	if name == "" {
+		name = "Your bridge"
+	}
+	a.nameLabel.SetText(name)
+	a.nameLabel.Show()
+	a.signInBtn.Hide()
 }
 
 // startLink opens the browser and shows the code to check there while it waits.
@@ -142,7 +123,7 @@ func (a *App) linkDialog(code *bridge.LinkCode, cancel context.CancelFunc) dialo
 	shown.TextSize = 30
 	shown.Alignment = fyne.TextAlignCenter
 
-	intro := widget.NewLabel("Finish in your browser. Check that it shows this code:")
+	intro := widget.NewLabel("Check that your browser shows this code:")
 	intro.Wrapping = fyne.TextWrapWord
 
 	var d dialog.Dialog
@@ -153,7 +134,6 @@ func (a *App) linkDialog(code *bridge.LinkCode, cancel context.CancelFunc) dialo
 		intro,
 		container.NewPadded(shown),
 		widget.NewProgressBarInfinite(),
-		widget.NewLabel("Waiting for the browser…"),
 		container.NewGridWithColumns(2, again, stop),
 	), a.window)
 	d.Resize(fyne.NewSize(340, 0))
@@ -163,17 +143,17 @@ func (a *App) linkDialog(code *bridge.LinkCode, cancel context.CancelFunc) dialo
 func linkMessage(err error) string {
 	switch {
 	case errors.Is(err, bridge.ErrLinkDeclined):
-		return "Sign in was declined in the browser."
+		return "You declined the sign in."
 	case errors.Is(err, bridge.ErrLinkExpired):
 		return "That code expired. Try again."
 	}
 	switch bridge.HTTPStatus(err) {
 	case 0:
-		return "Can't reach ScoreScrape. Check your internet connection."
+		return "Can't reach ScoreScrape. Check your internet."
 	case http.StatusTooManyRequests:
-		return "Too many tries. Wait a minute and try again."
+		return "Too many tries. Wait a minute."
 	}
-	return "Sign in isn't available right now. Try again later."
+	return "Sign in isn't working right now. Try again later."
 }
 
 // verifyLink asks ScoreScrape whether the bridge still works, and says so if it
@@ -200,11 +180,11 @@ func (a *App) verifyLink() {
 		}
 	case bridge.StatusSubscription:
 		a.stop()
-		a.setError("Your subscription ended, so this bridge is paused. Renew it at scorescrape.io.")
+		a.setError("Your subscription ended. Renew it at scorescrape.io.")
 	case bridge.StatusRemoved:
 		a.stop()
 		a.setBridge("", "")
-		a.setError("This bridge was removed from your account. Sign in to choose another.")
+		a.setError("This bridge was deleted. Sign in to pick another.")
 	}
 }
 
@@ -215,7 +195,7 @@ func (a *App) stop() {
 }
 
 func (a *App) showSettings() {
-	diag := widget.NewCheck("Share app diagnostics", func(on bool) {
+	diag := widget.NewCheck("Send diagnostics", func(on bool) {
 		a.fyne.Preferences().SetBool("diagnostics", on)
 		if a.bridge != nil {
 			a.bridge.SetVitalsEnabled(on)
@@ -223,10 +203,33 @@ func (a *App) showSettings() {
 	})
 	diag.SetChecked(a.diagnostics())
 
-	note := widget.NewLabel("Lets the Device page in your dashboard show this app's version, memory use and connection health. Nothing about your computer or other programs is sent.")
+	note := widget.NewLabel("Shows this app's version, memory use and connection status on your dashboard. Nothing else about your computer is sent.")
 	note.Wrapping = fyne.TextWrapWord
 
-	d := dialog.NewCustom("Settings", "Done", container.NewVBox(diag, note), a.window)
+	items := []fyne.CanvasObject{diag, note}
+
+	var d dialog.Dialog
+	if id, name := a.linkedBridge(); id != "" {
+		if name == "" {
+			name = "Your bridge"
+		}
+		who := widget.NewLabel(name)
+		who.Truncation = fyne.TextTruncateEllipsis
+		out := widget.NewButton("Sign out", func() {
+			a.setBridge("", "")
+			a.clearError()
+			d.Hide()
+		})
+		items = append(items, widget.NewSeparator(), container.NewBorder(nil, nil, nil, out, who))
+		if a.running() {
+			out.Disable()
+			hint := widget.NewLabel("Stop the bridge to sign out.")
+			hint.Importance = widget.LowImportance
+			items = append(items, hint)
+		}
+	}
+
+	d = dialog.NewCustom("Settings", "Done", container.NewVBox(items...), a.window)
 	d.Resize(fyne.NewSize(340, 0))
 	d.Show()
 }
