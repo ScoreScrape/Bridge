@@ -31,6 +31,10 @@ func runCLI() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 
 	b := bridge.New(bridgeID)
+	if os.Getenv("BRIDGE_VITALS") == "false" {
+		b.SetVitalsEnabled(false)
+		log.Println("Diagnostics reports are off (BRIDGE_VITALS=false)")
+	}
 
 	var lastDisconnect time.Time
 	var rapidCount int

@@ -22,8 +22,11 @@ func GetVersion() string {
 	return "dev"
 }
 
+// isHeadless is the Docker and command-line mode, which has no window.
+func isHeadless() bool { return os.Getenv("BRIDGE_GUI") == "false" }
+
 func GetAppType() string {
-	if os.Getenv("BRIDGE_GUI") == "false" {
+	if isHeadless() {
 		return "docker"
 	}
 	if strings.Contains(os.Args[0], ".app/Contents/MacOS/") || runtime.GOOS == "darwin" {
