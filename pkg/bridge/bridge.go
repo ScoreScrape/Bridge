@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,9 @@ type Bridge struct {
 	status        string
 	activityTimer *time.Timer
 
+	stats     *stats
+	vitalsOff atomic.Bool
+
 	publishQueue       chan []byte
 	stop               chan struct{}
 	onConnectionLost   func(error)
@@ -37,6 +41,7 @@ func New(bridgeID string) *Bridge {
 		dataTopic:    fmt.Sprintf("bridges/%s/data", bridgeID),
 		parser:       NewFrameParser(),
 		status:       "offline",
+		stats:        processStats,
 		publishQueue: make(chan []byte, 100),
 		stop:         make(chan struct{}),
 	}
@@ -90,9 +95,20 @@ func (b *Bridge) Connect(portName string, baudRate int) error {
 	lwt, _ := json.Marshal(map[string]string{"status": "offline"})
 
 	mqtt := NewMQTTClient(MQTTBroker, b.id, statusTopic, lwt)
-	mqtt.onConnectionLost = b.onConnectionLost
-	mqtt.onReconnecting = b.onMQTTReconnecting
+	mqtt.onConnectionLost = func(err error) {
+		b.stats.lost(err)
+		if b.onConnectionLost != nil {
+			b.onConnectionLost(err)
+		}
+	}
+	mqtt.onReconnecting = func(attempts int) {
+		b.stats.retried()
+		if b.onMQTTReconnecting != nil {
+			b.onMQTTReconnecting(attempts)
+		}
+	}
 	mqtt.onReconnect = func() {
+		b.stats.connected(time.Now())
 		// make sure we resubscribe to settings in case the broker dropped the session
 		mqtt.Subscribe(fmt.Sprintf("bridges/%s/settings", b.id), func(data []byte) {
 			var msg struct {
@@ -120,17 +136,21 @@ func (b *Bridge) Connect(portName string, baudRate int) error {
 
 		fmt.Printf("Bridge status republished as %q after MQTT reconnect\n", currentStatus)
 
+		b.publishVitals()
+
 		if b.onMQTTReconnected != nil {
 			b.onMQTTReconnected()
 		}
 	}
 
 	if err := mqtt.Connect(); err != nil {
+		b.stats.connectFailed(err)
 		b.serial.Close()
 		b.serial = nil
 		return err
 	}
 	b.mqtt = mqtt
+	b.stats.connected(time.Now())
 
 	mqtt.Subscribe(fmt.Sprintf("bridges/%s/settings", b.id), func(data []byte) {
 		var msg struct {
@@ -162,6 +182,7 @@ func (b *Bridge) Start(onData func([]byte)) error {
 
 	go b.publishLoop()
 	go b.flushLoop()
+	go b.vitalsLoop()
 
 	buf := make([]byte, 1024)
 	errCount := 0
@@ -195,6 +216,8 @@ func (b *Bridge) Start(onData func([]byte)) error {
 		if n == 0 {
 			continue
 		}
+		b.stats.rxBytes.Add(uint64(n))
+		b.stats.lastRx.Store(time.Now().UnixNano())
 
 		if onData != nil {
 			onData(buf[:n])
@@ -208,6 +231,7 @@ func (b *Bridge) Start(onData func([]byte)) error {
 			case <-b.stop:
 				return nil
 			default:
+				b.stats.txFailed.Add(1) // queue full
 			}
 		}
 	}
@@ -292,8 +316,15 @@ func (b *Bridge) publishLoop() {
 			topic := b.dataTopic
 			b.mu.RUnlock()
 
-			if mqtt != nil && mqtt.IsConnected() && len(frame) > 0 {
+			if len(frame) == 0 {
+				continue
+			}
+			if mqtt != nil && mqtt.IsConnected() {
 				mqtt.Publish(topic, frame)
+				b.stats.txMsgs.Add(1)
+				b.stats.txBytes.Add(uint64(len(frame)))
+			} else {
+				b.stats.txFailed.Add(1) // not connected
 			}
 		}
 	}
@@ -312,6 +343,7 @@ func (b *Bridge) flushLoop() {
 				select {
 				case b.publishQueue <- frame:
 				default:
+					b.stats.txFailed.Add(1)
 				}
 			}
 		}

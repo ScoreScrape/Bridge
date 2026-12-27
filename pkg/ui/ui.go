@@ -3,6 +3,7 @@ package ui
 import (
 	"bridge/pkg/bridge"
 	"bytes"
+	"context"
 	_ "embed"
 	"fmt"
 	"image/color"
@@ -63,12 +64,19 @@ type App struct {
 	bridge *bridge.Bridge
 
 	portSelect *widget.Select
-	idEntry    *widget.Entry
+	nameLabel  *widget.Label
+	signInBtn  *widget.Button
 	connectBtn *widget.Button
 	statusDot  *canvas.Circle
 	statusText *canvas.Text
 	rxDot      *canvas.Circle
 	errorLabel *widget.Label
+
+	// The bridge this app reports as.
+	bridgeID   string
+	bridgeName string
+	linker     *bridge.Linker
+	linkCancel context.CancelFunc
 
 	mu                sync.Mutex
 	state             state
@@ -92,13 +100,15 @@ func NewApp() *App {
 		w.SetIcon(icon)
 	}
 
-	ui := &App{fyne: a, window: w}
+	ui := &App{fyne: a, window: w, linker: bridge.NewLinker()}
+	ui.bridgeID = a.Preferences().String("bridge_id")
+	ui.bridgeName = a.Preferences().String("bridge_name")
 	ui.build()
 	return ui
 }
 
 func (a *App) Run() {
-	a.idEntry.SetText(a.fyne.Preferences().String("bridge_id"))
+	go a.verifyLink()
 	a.refreshPorts()
 	a.window.ShowAndRun()
 }
@@ -124,10 +134,15 @@ func (a *App) build() {
 	refresh := widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() { a.refreshPorts() })
 	refresh.Importance = widget.MediumImportance
 
-	a.idEntry = widget.NewEntry()
-	a.idEntry.PlaceHolder = "Paste Bridge ID"
+	a.nameLabel = widget.NewLabel("")
+	a.nameLabel.Alignment = fyne.TextAlignCenter
+	a.nameLabel.Importance = widget.LowImportance
+	a.nameLabel.Truncation = fyne.TextTruncateEllipsis
 
-	a.connectBtn = widget.NewButton("Connect Bridge", a.toggle)
+	a.signInBtn = widget.NewButton("Sign in", a.startLink)
+	a.signInBtn.Importance = widget.HighImportance
+
+	a.connectBtn = widget.NewButton("Start Bridge", a.toggle)
 	a.connectBtn.SetIcon(theme.LoginIcon())
 	a.connectBtn.Importance = widget.HighImportance
 
@@ -149,23 +164,30 @@ func (a *App) build() {
 		layout.NewSpacer(),
 	)
 
+	gap := canvas.NewRectangle(color.Transparent)
+	gap.SetMinSize(fyne.NewSize(0, 2))
+
 	form := container.NewVBox(
 		widget.NewLabelWithStyle("SERIAL PORT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, nil, refresh, a.portSelect),
-		container.NewPadded(widget.NewLabel("")),
-		widget.NewLabelWithStyle("BRIDGE ID", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		a.idEntry,
+		gap,
+		a.signInBtn,
 	)
+
+	settings := widget.NewButtonWithIcon("", theme.SettingsIcon(), a.showSettings)
+	settings.Importance = widget.LowImportance
 
 	a.window.SetContent(container.NewVBox(
 		container.NewPadded(logo),
-		container.NewPadded(statusRow),
+		container.NewPadded(container.NewBorder(nil, nil, nil, settings, statusRow)),
+		a.nameLabel,
 		container.NewPadded(widget.NewSeparator()),
 		container.NewPadded(widget.NewCard("Configuration", "", form)),
 		container.NewPadded(errorBox),
 		container.NewPadded(a.connectBtn),
 		layout.NewSpacer(),
 	))
+	a.refreshBridge()
 }
 
 func (a *App) refreshPorts() {
@@ -194,7 +216,8 @@ func (a *App) toggle() {
 	a.busy = true
 	a.mu.Unlock()
 
-	go a.connect(a.idEntry.Text, a.portSelect.Selected)
+	id, _ := a.linkedBridge()
+	go a.connect(id, a.portSelect.Selected)
 }
 
 func (a *App) connect(id, port string) {
@@ -205,7 +228,7 @@ func (a *App) connect(id, port string) {
 	}()
 
 	if id == "" {
-		a.setError("Please enter a Bridge ID")
+		a.setError("Sign in first")
 		return
 	}
 	if port == "" {
@@ -214,13 +237,12 @@ func (a *App) connect(id, port string) {
 	}
 
 	a.clearError()
-	a.fyne.Preferences().SetString("bridge_id", id)
 	a.fyne.Preferences().SetString("serial_port", port)
 
 	// Ensure any previous bridge is fully cleaned up
 	a.cleanupBridge()
 
-	a.bridge = bridge.New(id)
+	a.bridge = a.newBridge(id)
 	a.setState(connecting)
 
 	a.bridge.SetConnectionLostHandler(func(err error) {
@@ -247,6 +269,10 @@ func (a *App) connect(id, port string) {
 		if s == reconnecting {
 			a.setError(fmt.Sprintf("Reconnecting to MQTT (attempt %d)...", attempts))
 		}
+		// A bridge that was removed or paused never comes back by retrying.
+		if attempts == 3 {
+			go a.verifyLink()
+		}
 	})
 
 	// When MQTT successfully reconnects, restore the GUI to connected state
@@ -263,6 +289,9 @@ func (a *App) connect(id, port string) {
 		a.cleanupBridge()
 		a.setState(disconnected)
 		a.setError(errMsg)
+		if unauthorized(err) {
+			a.verifyLink()
+		}
 
 		a.mu.Lock()
 		a.reconnectAttempts = 0
@@ -361,11 +390,11 @@ func (a *App) setState(s state) {
 	a.statusText.Refresh()
 
 	if s == connected || s == connecting || s == reconnecting {
-		a.connectBtn.SetText("Disconnect Bridge")
+		a.connectBtn.SetText("Stop Bridge")
 		a.connectBtn.SetIcon(theme.LogoutIcon())
 		a.connectBtn.Importance = widget.LowImportance
 	} else {
-		a.connectBtn.SetText("Connect Bridge")
+		a.connectBtn.SetText("Start Bridge")
 		a.connectBtn.SetIcon(theme.LoginIcon())
 		a.connectBtn.Importance = widget.HighImportance
 	}
@@ -374,6 +403,7 @@ func (a *App) setState(s state) {
 	if s == connected {
 		a.clearError()
 	}
+	a.refreshBridge()
 }
 
 func (a *App) setError(msg string) {
@@ -389,7 +419,7 @@ func (a *App) formatConnectionError(err error) string {
 
 	// MQTT duplicate connection (EOF means another bridge with same ID is connected)
 	if contains(errMsg, "EOF") {
-		return "Another bridge with this ID is already connected. Disconnect it first or use a different Bridge ID."
+		return "Another app is using this bridge. Stop it first."
 	}
 
 	// Serial port errors
@@ -416,12 +446,17 @@ func (a *App) formatConnectionError(err error) string {
 	if contains(errMsg, "timeout") || contains(errMsg, "timed out") {
 		return "Connection timeout. Check your internet connection."
 	}
-	if contains(errMsg, "not authorized") || contains(errMsg, "bad user name or password") {
-		return "Authentication failed. Check your Bridge ID."
+	if unauthorized(err) {
+		return "ScoreScrape rejected this bridge. Try signing out and back in."
 	}
 
 	// Generic fallback
 	return "Connection failed: " + errMsg
+}
+
+func unauthorized(err error) bool {
+	msg := err.Error()
+	return contains(msg, "not authorized") || contains(msg, "bad user name or password")
 }
 
 func contains(s, substr string) bool {
