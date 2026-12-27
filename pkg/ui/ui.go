@@ -66,6 +66,9 @@ type App struct {
 	portSelect *widget.Select
 	nameLabel  *widget.Label
 	signInBtn  *widget.Button
+	signInErr  *widget.Label
+	mainView   fyne.CanvasObject // the bridge controls, shown when signed in
+	signInView fyne.CanvasObject // takes over the whole window when signed out
 	connectBtn *widget.Button
 	statusDot  *canvas.Circle
 	statusText *canvas.Text
@@ -114,9 +117,12 @@ func (a *App) Run() {
 }
 
 func (a *App) build() {
-	logo := canvas.NewImageFromReader(bytes.NewReader(logoBytes), "logo.png")
-	logo.FillMode = canvas.ImageFillContain
-	logo.SetMinSize(fyne.NewSize(180, 45))
+	newLogo := func() fyne.CanvasObject {
+		logo := canvas.NewImageFromReader(bytes.NewReader(logoBytes), "logo.png")
+		logo.FillMode = canvas.ImageFillContain
+		logo.SetMinSize(fyne.NewSize(180, 45))
+		return container.NewPadded(logo)
+	}
 
 	a.statusDot = canvas.NewCircle(gray)
 	a.statusDot.Resize(fyne.NewSize(10, 10))
@@ -142,6 +148,11 @@ func (a *App) build() {
 	a.signInBtn = widget.NewButton("Sign in", a.startLink)
 	a.signInBtn.Importance = widget.HighImportance
 
+	a.signInErr = widget.NewLabel("")
+	a.signInErr.Wrapping = fyne.TextWrapWord
+	a.signInErr.Alignment = fyne.TextAlignCenter
+	a.signInErr.TextStyle = fyne.TextStyle{Italic: true}
+
 	a.connectBtn = widget.NewButton("Start Bridge", a.toggle)
 	a.connectBtn.SetIcon(theme.LoginIcon())
 	a.connectBtn.Importance = widget.HighImportance
@@ -164,21 +175,16 @@ func (a *App) build() {
 		layout.NewSpacer(),
 	)
 
-	gap := canvas.NewRectangle(color.Transparent)
-	gap.SetMinSize(fyne.NewSize(0, 2))
-
 	form := container.NewVBox(
 		widget.NewLabelWithStyle("SERIAL PORT", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, nil, refresh, a.portSelect),
-		gap,
-		a.signInBtn,
 	)
 
 	settings := widget.NewButtonWithIcon("", theme.SettingsIcon(), a.showSettings)
 	settings.Importance = widget.LowImportance
 
-	a.window.SetContent(container.NewVBox(
-		container.NewPadded(logo),
+	a.mainView = container.NewVBox(
+		newLogo(),
 		container.NewPadded(container.NewBorder(nil, nil, nil, settings, statusRow)),
 		a.nameLabel,
 		container.NewPadded(widget.NewSeparator()),
@@ -186,7 +192,24 @@ func (a *App) build() {
 		container.NewPadded(errorBox),
 		container.NewPadded(a.connectBtn),
 		layout.NewSpacer(),
-	))
+	)
+
+	welcome := widget.NewLabel("Link this app to your ScoreScrape Bridge.")
+	welcome.Alignment = fyne.TextAlignCenter
+	welcome.Importance = widget.LowImportance
+
+	a.signInView = container.NewBorder(
+		newLogo(), container.NewPadded(a.signInErr), nil, nil,
+		container.NewPadded(container.NewVBox(
+			layout.NewSpacer(),
+			widget.NewLabelWithStyle("Sign in to get started", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
+			welcome,
+			a.signInBtn,
+			layout.NewSpacer(),
+		)),
+	)
+
+	a.window.SetContent(container.NewStack(a.mainView, a.signInView))
 	a.refreshBridge()
 }
 
@@ -406,12 +429,15 @@ func (a *App) setState(s state) {
 	a.refreshBridge()
 }
 
+// Errors show on whichever view is up: the main one, or the sign in screen.
 func (a *App) setError(msg string) {
 	a.errorLabel.SetText("⚠️  " + msg)
+	a.signInErr.SetText("⚠️  " + msg)
 }
 
 func (a *App) clearError() {
 	a.errorLabel.SetText("")
+	a.signInErr.SetText("")
 }
 
 func (a *App) formatConnectionError(err error) string {

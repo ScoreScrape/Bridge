@@ -49,20 +49,21 @@ func (a *App) running() bool {
 	return a.state == connected || a.state == connecting || a.state == reconnecting
 }
 
-// refreshBridge shows the bridge's name when signed in, and the Sign in button when not.
+// refreshBridge shows the bridge controls when signed in, and the sign in screen
+// over the whole window when not, since nothing works until you are.
 func (a *App) refreshBridge() {
 	id, name := a.linkedBridge()
 	if id == "" {
-		a.nameLabel.Hide()
-		a.signInBtn.Show()
+		a.mainView.Hide()
+		a.signInView.Show()
 		return
 	}
 	if name == "" {
 		name = "Your bridge"
 	}
 	a.nameLabel.SetText(name)
-	a.nameLabel.Show()
-	a.signInBtn.Hide()
+	a.signInView.Hide()
+	a.mainView.Show()
 }
 
 // startLink opens the browser and shows the code to check there while it waits.
