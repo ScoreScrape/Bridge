@@ -5,8 +5,9 @@ import (
 	"context"
 	"errors"
 	"image/color"
+	"net/http"
 	"net/url"
-	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -15,21 +16,16 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// diagnostics reports whether the app may send its health report. It is on
-// unless the person turned it off in Settings.
 func (a *App) diagnostics() bool {
 	return a.fyne.Preferences().BoolWithFallback("diagnostics", true)
 }
 
-// newBridge makes the connection for id, reporting on the app's health unless
-// the person turned that off.
 func (a *App) newBridge(id string) *bridge.Bridge {
 	b := bridge.New(id)
 	b.SetVitalsEnabled(a.diagnostics())
 	return b
 }
 
-// setBridge records which bridge this app reports as.
 func (a *App) setBridge(id, name string) {
 	a.mu.Lock()
 	a.bridgeID, a.bridgeName = id, name
@@ -40,8 +36,7 @@ func (a *App) setBridge(id, name string) {
 	a.refreshBridge()
 }
 
-// linkedBridge is the bridge to report as, which a link finishing on its own
-// goroutine can change while the window is reading it.
+// linkedBridge is read from the window and written by the sign-in goroutine.
 func (a *App) linkedBridge() (id, name string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -54,25 +49,25 @@ func (a *App) running() bool {
 	return a.state == connected || a.state == connecting || a.state == reconnecting
 }
 
-// refreshBridge shows which bridge the app is linked to. Relinking is off while
-// connected, because the bridge is the connection's identity.
+// refreshBridge shows who is signed in. Signing out is off while connected,
+// because the bridge is the connection's identity.
 func (a *App) refreshBridge() {
 	id, name := a.linkedBridge()
 	switch {
 	case id == "":
-		a.bridgeLabel.SetText("Not linked to a bridge yet.")
-		a.linkBtn.SetText("Link with ScoreScrape")
+		a.bridgeLabel.SetText("Not signed in")
+		a.linkBtn.SetText("Sign in")
 		a.linkBtn.Importance = widget.HighImportance
 	case name != "":
-		a.bridgeLabel.SetText("Linked to " + name)
-		a.linkBtn.SetText("Link a different bridge")
+		a.bridgeLabel.SetText(name)
+		a.linkBtn.SetText("Sign out")
 		a.linkBtn.Importance = widget.MediumImportance
 	default:
-		a.bridgeLabel.SetText("Using Bridge ID " + shortID(id))
-		a.linkBtn.SetText("Link with ScoreScrape")
+		a.bridgeLabel.SetText("Your bridge")
+		a.linkBtn.SetText("Sign out")
 		a.linkBtn.Importance = widget.MediumImportance
 	}
-	if a.running() {
+	if id != "" && a.running() {
 		a.linkBtn.Disable()
 	} else {
 		a.linkBtn.Enable()
@@ -80,19 +75,20 @@ func (a *App) refreshBridge() {
 	a.linkBtn.Refresh()
 }
 
-func shortID(id string) string {
-	if len(id) > 8 {
-		return id[:8] + "…"
+func (a *App) toggleSignIn() {
+	if id, _ := a.linkedBridge(); id != "" {
+		a.setBridge("", "")
+		a.clearError()
+		return
 	}
-	return id
+	a.startLink()
 }
 
-// startLink opens the browser to sign in and choose a bridge, and shows the
-// code to check there while it waits.
+// startLink opens the browser and shows the code to check there while it waits.
 func (a *App) startLink() {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
-	if a.linkCancel != nil { // a link is already in progress
+	if a.linkCancel != nil {
 		a.mu.Unlock()
 		cancel()
 		return
@@ -140,57 +136,85 @@ func openBrowser(app fyne.App, address string) {
 	}
 }
 
-// linkDialog is what the person sees while the browser is open.
 func (a *App) linkDialog(code *bridge.LinkCode, cancel context.CancelFunc) dialog.Dialog {
 	shown := canvas.NewText(code.UserCode, color.White)
 	shown.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 	shown.TextSize = 30
 	shown.Alignment = fyne.TextAlignCenter
 
-	intro := widget.NewLabel("Sign in on the page that just opened and choose a bridge. Make sure it shows this code:")
+	intro := widget.NewLabel("Finish in your browser. Check that it shows this code:")
 	intro.Wrapping = fyne.TextWrapWord
 
 	var d dialog.Dialog
-	again := widget.NewButton("Open the page again", func() { openBrowser(a.fyne, code.URL) })
+	again := widget.NewButton("Open again", func() { openBrowser(a.fyne, code.URL) })
 	stop := widget.NewButton("Cancel", func() { cancel(); d.Hide() })
 
-	d = dialog.NewCustomWithoutButtons("Link with ScoreScrape", container.NewVBox(
+	d = dialog.NewCustomWithoutButtons("Sign in", container.NewVBox(
 		intro,
 		container.NewPadded(shown),
 		widget.NewProgressBarInfinite(),
-		widget.NewLabel("Waiting for you to approve…"),
+		widget.NewLabel("Waiting for the browser…"),
 		container.NewGridWithColumns(2, again, stop),
 	), a.window)
 	d.Resize(fyne.NewSize(340, 0))
 	return d
 }
 
-// linkMessage is what to tell the person about a link that did not finish.
 func linkMessage(err error) string {
 	switch {
 	case errors.Is(err, bridge.ErrLinkDeclined):
-		return "The link was declined in the browser."
+		return "Sign in was declined in the browser."
 	case errors.Is(err, bridge.ErrLinkExpired):
-		return "The link code expired. Try linking again."
+		return "That code expired. Try again."
 	}
-	// The server's own words, for the cases where it says what to do ("try again in a minute").
-	if msg := err.Error(); strings.Contains(msg, "try again") {
-		return msg
+	switch bridge.HTTPStatus(err) {
+	case 0:
+		return "Can't reach ScoreScrape. Check your internet connection."
+	case http.StatusTooManyRequests:
+		return "Too many tries. Wait a minute and try again."
 	}
-	return "Couldn't reach ScoreScrape to link. Check your internet connection and try again."
+	return "Sign in isn't available right now. Try again later."
 }
 
-// showSettings holds what most people never need: typing a Bridge ID by hand,
-// and whether the app reports on its own health.
-func (a *App) showSettings() {
-	current, _ := a.linkedBridge()
-	id := widget.NewEntry()
-	id.PlaceHolder = "Paste Bridge ID"
-	id.SetText(current)
-	if a.running() {
-		id.Disable()
+// verifyLink asks ScoreScrape whether the bridge still works, and says so if it
+// doesn't. It says nothing when it can't ask, since being offline proves nothing.
+func (a *App) verifyLink() {
+	id, name := a.linkedBridge()
+	if id == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	got, err := a.linker.Check(ctx, id)
+	if err != nil {
+		return
+	}
+	if now, _ := a.linkedBridge(); now != id {
+		return // signed out, or in as another bridge, while we asked
 	}
 
+	switch got.Status {
+	case bridge.StatusActive:
+		if got.Name != "" && got.Name != name {
+			a.setBridge(id, got.Name)
+		}
+	case bridge.StatusSubscription:
+		a.stop()
+		a.setError("Your subscription ended, so this bridge is paused. Renew it at scorescrape.io.")
+	case bridge.StatusRemoved:
+		a.stop()
+		a.setBridge("", "")
+		a.setError("This bridge was removed from your account. Sign in to choose another.")
+	}
+}
+
+func (a *App) stop() {
+	if a.running() {
+		a.disconnect()
+	}
+}
+
+func (a *App) showSettings() {
 	diag := widget.NewCheck("Share app diagnostics", func(on bool) {
 		a.fyne.Preferences().SetBool("diagnostics", on)
 		if a.bridge != nil {
@@ -199,41 +223,10 @@ func (a *App) showSettings() {
 	})
 	diag.SetChecked(a.diagnostics())
 
-	wrap := func(text string) *widget.Label {
-		l := widget.NewLabel(text)
-		l.Wrapping = fyne.TextWrapWord
-		return l
-	}
-	bold := fyne.TextStyle{Bold: true}
+	note := widget.NewLabel("Lets the Device page in your dashboard show this app's version, memory use and connection health. Nothing about your computer or other programs is sent.")
+	note.Wrapping = fyne.TextWrapWord
 
-	d := dialog.NewCustom("Settings", "Done", container.NewVBox(
-		widget.NewLabelWithStyle("BRIDGE ID", fyne.TextAlignLeading, bold),
-		wrap("Linking is easier. Type an ID here only if you were given one. Clear it to unlink this app."),
-		id,
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle("DIAGNOSTICS", fyne.TextAlignLeading, bold),
-		diag,
-		wrap("Lets the Device page in your dashboard show this app's version, memory use and connection health. Nothing about your computer or other programs is sent."),
-	), a.window)
-	d.SetOnClosed(func() { a.applyTypedID(id.Text) })
+	d := dialog.NewCustom("Settings", "Done", container.NewVBox(diag, note), a.window)
 	d.Resize(fyne.NewSize(340, 0))
 	d.Show()
-}
-
-// applyTypedID takes what was typed in Settings: a different ID, or nothing to unlink.
-func (a *App) applyTypedID(typed string) {
-	if a.running() {
-		return
-	}
-	next := strings.TrimSpace(typed)
-	current, _ := a.linkedBridge()
-	switch {
-	case next == current:
-	case next == "":
-		a.setBridge("", "")
-	case !bridge.IsBridgeID(next):
-		a.setError("That doesn't look like a Bridge ID.")
-	default:
-		a.setBridge(strings.ToLower(next), "")
-	}
 }

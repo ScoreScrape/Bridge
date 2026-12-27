@@ -15,32 +15,30 @@ import (
 	"time"
 )
 
-// The app reports a small snapshot of itself to bridges/<id>/vitals about once
-// a minute, in the same envelope a Bridge Pro uses, so the Device page in the
-// dashboard can show it. It is deliberately narrow: this runs on people's own
-// computers. It says what the app is, how it is doing and what it has relayed.
-// It never says anything about the computer or its owner: no hostname, user
-// name, address, other programs, or list of ports. Error text is reduced to a
-// category, because Go's network errors include the computer's own address.
+// About once a minute the app publishes a small report to bridges/<id>/vitals, in
+// the same format a Bridge Pro uses, for the Device page in the dashboard.
 //
-// A field that is not known is left out rather than sent as zero. Fields are
-// only ever added, so the dashboard ignores what it doesn't know.
+// It runs on people's own computers, so the report stays narrow: what the app is,
+// how it's doing and what it has relayed. It leaves out the hostname, user name,
+// addresses, other programs and the list of ports. Errors are reduced to a category
+// because Go's network errors contain the computer's own address.
+//
+// A value that isn't known is left out, not sent as zero. Fields are only ever added.
 
 const (
 	vitalsVersion  = 1
 	vitalsInterval = time.Minute
 )
 
-// stats is what the snapshot is built from. There is one per process: the GUI
-// makes a new Bridge on every connect, and the counters, the start time and the
-// boot ID are about the app, not about one connection.
+// stats feeds the report. There is one per process, because the GUI makes a new
+// Bridge on every connect and these numbers belong to the app, not to one connection.
 type stats struct {
 	start  time.Time
 	bootID string
 
 	rxBytes, txMsgs, txBytes, txFailed atomic.Uint64
-	lastRx                             atomic.Int64 // unix nanoseconds of the last serial byte, 0 if none
-	sessionStart                       atomic.Int64 // unix nanoseconds the current MQTT session began, 0 if none
+	lastRx                             atomic.Int64 // unix nanoseconds, 0 if nothing yet
+	sessionStart                       atomic.Int64 // unix nanoseconds, 0 if not connected
 
 	mu           sync.Mutex
 	connects     uint64
@@ -53,14 +51,13 @@ type stats struct {
 
 func newStats() *stats {
 	id := make([]byte, 6)
-	rand.Read(id) // never fails on the platforms we build for
+	rand.Read(id)
 	return &stats{start: time.Now(), bootID: hex.EncodeToString(id)}
 }
 
 var processStats = newStats()
 
-// connected records that an MQTT session began. retries is how many reconnect
-// attempts it took; all but the last failed.
+// connected counts the attempts before this session as failures, all but the last.
 func (s *stats) connected(now time.Time) {
 	s.mu.Lock()
 	s.connects++
@@ -92,8 +89,7 @@ func (s *stats) lost(err error) {
 	s.mu.Unlock()
 }
 
-// cloudError names what went wrong without repeating the error, which for a
-// network failure carries the computer's own address.
+// cloudError names what went wrong without the error text.
 func cloudError(err error) string {
 	if err == nil {
 		return ""
@@ -119,7 +115,6 @@ func cloudError(err error) string {
 	return "Connection lost"
 }
 
-// Snapshot is what the app reports about itself, ready to publish.
 func (b *Bridge) snapshot(now time.Time) map[string]any {
 	s := b.stats
 
@@ -146,7 +141,7 @@ func (b *Bridge) snapshot(now time.Time) map[string]any {
 			"mode":    mode,
 		},
 		"proc": map[string]any{
-			// What the app holds from the operating system, not the whole computer.
+			// Memory the app holds, not the whole computer's.
 			"mem":        mem.Sys,
 			"goroutines": runtime.NumGoroutine(),
 		},
@@ -191,9 +186,8 @@ func (b *Bridge) snapshot(now time.Time) map[string]any {
 	return v
 }
 
-// portLabel is the port's name ("COM3", "cu.usbserial-1410") and never the path
-// to it, which on a computer can include a user's folder. It splits on both
-// kinds of separator so the answer doesn't depend on the system running it.
+// portLabel is the port's name ("COM3", "cu.usbserial-1410") without its path.
+// It splits on both kinds of separator, so Windows paths work on any system.
 func portLabel(port string) string {
 	if i := strings.LastIndexAny(port, `/\`); i >= 0 {
 		return port[i+1:]
@@ -208,18 +202,14 @@ func brokerHost() string {
 	return MQTTBroker
 }
 
-// SetVitalsEnabled turns the report on or off. It is on unless the person
-// turned it off, in the app or with BRIDGE_VITALS=false.
+// SetVitalsEnabled turns the report on or off. It starts on.
 func (b *Bridge) SetVitalsEnabled(on bool) {
 	b.vitalsOff.Store(!on)
 }
 
-// VitalsEnabled reports whether the app is sending its report.
 func (b *Bridge) VitalsEnabled() bool { return !b.vitalsOff.Load() }
 
-// publishVitals sends the snapshot, retained, so the dashboard has it even
-// when it looks between reports. It does nothing when reports are off or the
-// connection is down.
+// publishVitals sends the report retained, so the dashboard has it between reports.
 func (b *Bridge) publishVitals() {
 	if b.vitalsOff.Load() {
 		return

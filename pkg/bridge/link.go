@@ -15,36 +15,25 @@ import (
 	"time"
 )
 
-// Linking the app to a bridge without copying an ID: the app asks the API for a
-// pair of codes, sends the person to the website to sign in and pick a bridge,
-// and polls until they have. It is the device authorization flow (RFC 8628).
-//
-// The long code never leaves this program and the API; the person only ever
-// sees the short one, to check that the page they approve is the app they are
-// looking at.
+// Signing in uses the device authorization flow (RFC 8628). The app asks the API
+// for two codes, opens the website, and polls until the person has signed in and
+// picked a bridge. The long code stays between the app and the API. The person
+// only sees the short one, to check that the page they approve belongs to this app.
 
 const (
 	DefaultAPIBase = "https://api.scorescrape.io"
 
-	// If the API's answers cannot be reached for this many polls in a row, give up.
 	maxPollFailures = 20
-	// The API asks for a slower pace by answering 429; this is how much slower.
+	// How much slower to poll after the API answers 429.
 	slowDown = 5 * time.Second
 )
 
-// ErrLinkDeclined means the person pressed Deny in the browser.
 var ErrLinkDeclined = errors.New("the link was declined in the browser")
-
-// ErrLinkExpired means the code ran out before anyone approved it.
 var ErrLinkExpired = errors.New("the link code expired")
 
 var bridgeIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-// IsBridgeID reports whether s is shaped like a Bridge ID.
-func IsBridgeID(s string) bool { return bridgeIDPattern.MatchString(s) }
-
-// APIBase is the ScoreScrape API's address. BRIDGE_API_URL points a build at
-// another one, such as the development API.
+// APIBase is the API's address. BRIDGE_API_URL points a build at another one.
 func APIBase() string {
 	if v := strings.TrimRight(os.Getenv("BRIDGE_API_URL"), "/"); v != "" {
 		return v
@@ -52,27 +41,36 @@ func APIBase() string {
 	return DefaultAPIBase
 }
 
-// LinkCode is what the person needs to finish a link, and what the app needs to
-// find out that they did.
 type LinkCode struct {
-	// UserCode is shown in the app ("ABCD-EFGH") and checked by the person.
+	// UserCode is what the app shows ("ABCD-EFGH").
 	UserCode string
-	// URL is the page to open: the website, with the code filled in.
-	URL string
-	// ExpiresAt is when the code stops working.
+	// URL is the sign-in page with the code filled in.
+	URL       string
 	ExpiresAt time.Time
 
 	deviceCode string
 	interval   time.Duration
 }
 
-// LinkResult is the bridge the person chose.
 type LinkResult struct {
 	BridgeID   string
 	BridgeName string
 }
 
-// Linker talks to the API. The zero value is not usable; use NewLinker.
+// Standing says whether a linked bridge still works.
+type Standing struct {
+	// Status is StatusActive, StatusSubscription or StatusRemoved.
+	Status string `json:"status"`
+	Name   string `json:"name"`
+}
+
+const (
+	StatusActive = "active"
+	// StatusSubscription means the bridge is suspended until the subscription is renewed.
+	StatusSubscription = "subscription"
+	StatusRemoved      = "removed"
+)
+
 type Linker struct {
 	Base string
 	HTTP *http.Client
@@ -101,8 +99,8 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// post sends a JSON body and decodes a JSON answer of at most 4 KiB. A non-2xx
-// answer comes back as an *apiError.
+// post sends JSON and reads at most 4 KiB of JSON back. An answer that isn't 2xx
+// becomes an *apiError.
 func (l *Linker) post(ctx context.Context, path string, body, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -147,6 +145,16 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("the ScoreScrape server answered %d", e.status)
 }
 
+// HTTPStatus is the status the server answered with, or 0 if err isn't an answer
+// from the server (the request never got there).
+func HTTPStatus(err error) int {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.status
+	}
+	return 0
+}
+
 // Start asks for a pair of codes.
 func (l *Linker) Start(ctx context.Context) (*LinkCode, error) {
 	var out struct {
@@ -164,7 +172,7 @@ func (l *Linker) Start(ctx context.Context) (*LinkCode, error) {
 		return nil, err
 	}
 
-	// This URL is opened in the person's browser: only web addresses will do.
+	// This opens in the person's browser, so it has to be a web address.
 	u, perr := url.Parse(out.VerificationURL)
 	if perr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || out.DeviceCode == "" || out.UserCode == "" {
 		return nil, errors.New("the ScoreScrape server sent an unusable link")
@@ -183,8 +191,8 @@ func (l *Linker) Start(ctx context.Context) (*LinkCode, error) {
 	}, nil
 }
 
-// Wait polls until the person decides, the code runs out, or ctx ends. A
-// network that comes and goes does not end it; a long run of failures does.
+// Wait polls until the person decides, the code runs out, or ctx ends. It rides
+// out a flaky connection and gives up after a long run of failures.
 func (l *Linker) Wait(ctx context.Context, code *LinkCode) (LinkResult, error) {
 	interval := code.interval
 	failures := 0
@@ -207,15 +215,12 @@ func (l *Linker) Wait(ctx context.Context, code *LinkCode) (LinkResult, error) {
 			if ctx.Err() != nil {
 				return LinkResult{}, ctx.Err()
 			}
-			var ae *apiError
-			if errors.As(err, &ae) {
-				switch {
-				case ae.status == http.StatusTooManyRequests:
-					interval += slowDown
-					continue
-				case ae.status >= 400 && ae.status < 500:
-					return LinkResult{}, err // the server will not accept this request however often it is sent
-				}
+			switch status := HTTPStatus(err); {
+			case status == http.StatusTooManyRequests:
+				interval += slowDown
+				continue
+			case status >= 400 && status < 500:
+				return LinkResult{}, err // sending it again won't change the answer
 			}
 			failures++
 			if failures >= maxPollFailures {
@@ -240,4 +245,17 @@ func (l *Linker) Wait(ctx context.Context, code *LinkCode) (LinkResult, error) {
 			return LinkResult{}, fmt.Errorf("unexpected answer %q from ScoreScrape", out.Status)
 		}
 	}
+}
+
+// Check asks whether the bridge still works, and what it is called now.
+func (l *Linker) Check(ctx context.Context, bridgeID string) (Standing, error) {
+	var out Standing
+	if err := l.post(ctx, "/v1/bridge/link/check", map[string]string{"bridge_id": bridgeID}, &out); err != nil {
+		return Standing{}, err
+	}
+	switch out.Status {
+	case StatusActive, StatusSubscription, StatusRemoved:
+		return out, nil
+	}
+	return Standing{}, fmt.Errorf("unexpected answer %q from ScoreScrape", out.Status)
 }

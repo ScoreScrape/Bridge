@@ -231,7 +231,7 @@ func (b *Bridge) Start(onData func([]byte)) error {
 			case <-b.stop:
 				return nil
 			default:
-				b.stats.txFailed.Add(1) // the queue is full: this frame is dropped
+				b.stats.txFailed.Add(1) // queue full
 			}
 		}
 	}
@@ -324,7 +324,7 @@ func (b *Bridge) publishLoop() {
 				b.stats.txMsgs.Add(1)
 				b.stats.txBytes.Add(uint64(len(frame)))
 			} else {
-				b.stats.txFailed.Add(1) // the connection is down: this frame is lost
+				b.stats.txFailed.Add(1) // not connected
 			}
 		}
 	}

@@ -72,7 +72,7 @@ type App struct {
 	rxDot       *canvas.Circle
 	errorLabel  *widget.Label
 
-	// The bridge this app reports as. Set by linking, or by typing an ID in Settings.
+	// The bridge this app reports as.
 	bridgeID   string
 	bridgeName string
 	linker     *bridge.Linker
@@ -86,11 +86,7 @@ type App struct {
 }
 
 func NewApp() *App {
-	return newApp(app.NewWithID("io.scorescrape.bridge"))
-}
-
-// newApp builds the window on a given Fyne app, so a test can use a headless one.
-func newApp(a fyne.App) *App {
+	a := app.NewWithID("io.scorescrape.bridge")
 	a.Settings().SetTheme(&darkTheme{})
 
 	w := a.NewWindow("ScoreScrape Bridge")
@@ -112,6 +108,7 @@ func newApp(a fyne.App) *App {
 }
 
 func (a *App) Run() {
+	go a.verifyLink()
 	a.refreshPorts()
 	a.window.ShowAndRun()
 }
@@ -140,7 +137,7 @@ func (a *App) build() {
 	a.bridgeLabel = widget.NewLabel("")
 	a.bridgeLabel.Wrapping = fyne.TextWrapWord
 
-	a.linkBtn = widget.NewButton("", a.startLink)
+	a.linkBtn = widget.NewButton("", a.toggleSignIn)
 
 	a.connectBtn = widget.NewButton("Connect Bridge", a.toggle)
 	a.connectBtn.SetIcon(theme.LoginIcon())
@@ -229,7 +226,7 @@ func (a *App) connect(id, port string) {
 	}()
 
 	if id == "" {
-		a.setError("Link this app to a bridge first")
+		a.setError("Sign in first")
 		return
 	}
 	if port == "" {
@@ -270,6 +267,10 @@ func (a *App) connect(id, port string) {
 		if s == reconnecting {
 			a.setError(fmt.Sprintf("Reconnecting to MQTT (attempt %d)...", attempts))
 		}
+		// A bridge that was removed or paused never comes back by retrying.
+		if attempts == 3 {
+			go a.verifyLink()
+		}
 	})
 
 	// When MQTT successfully reconnects, restore the GUI to connected state
@@ -286,6 +287,9 @@ func (a *App) connect(id, port string) {
 		a.cleanupBridge()
 		a.setState(disconnected)
 		a.setError(errMsg)
+		if unauthorized(err) {
+			a.verifyLink()
+		}
 
 		a.mu.Lock()
 		a.reconnectAttempts = 0
@@ -413,7 +417,7 @@ func (a *App) formatConnectionError(err error) string {
 
 	// MQTT duplicate connection (EOF means another bridge with same ID is connected)
 	if contains(errMsg, "EOF") {
-		return "Another bridge with this ID is already connected. Disconnect it first or use a different Bridge ID."
+		return "Another app is already connected to this bridge. Disconnect it first."
 	}
 
 	// Serial port errors
@@ -440,12 +444,17 @@ func (a *App) formatConnectionError(err error) string {
 	if contains(errMsg, "timeout") || contains(errMsg, "timed out") {
 		return "Connection timeout. Check your internet connection."
 	}
-	if contains(errMsg, "not authorized") || contains(errMsg, "bad user name or password") {
-		return "Authentication failed. Check your Bridge ID."
+	if unauthorized(err) {
+		return "ScoreScrape didn't accept this bridge. Try signing out and in again."
 	}
 
 	// Generic fallback
 	return "Connection failed: " + errMsg
+}
+
+func unauthorized(err error) bool {
+	msg := err.Error()
+	return contains(msg, "not authorized") || contains(msg, "bad user name or password")
 }
 
 func contains(s, substr string) bool {

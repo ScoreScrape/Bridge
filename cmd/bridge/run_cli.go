@@ -33,7 +33,7 @@ func runCLI() {
 	b := bridge.New(bridgeID)
 	if os.Getenv("BRIDGE_VITALS") == "false" {
 		b.SetVitalsEnabled(false)
-		log.Println("Diagnostics reports are off (BRIDGE_VITALS=false)")
+		log.Println("Diagnostics are off (BRIDGE_VITALS=false)")
 	}
 
 	var lastDisconnect time.Time
