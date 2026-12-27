@@ -103,11 +103,13 @@ jobs:
                 # Sign after rename so the signature covers the final bundle name.
                 codesign --force --deep --sign - "$DEST"
 
-                # Create a zip for release (ditto zip preserves resource forks/attrs
-                # and Unix permissions — plain zip does not)
-                ditto -c -k --sequesterRsrc --keepParent \
-                  "$DEST" \
-                  "ScoreScrape-Bridge-${{ matrix.os }}-${{ matrix.arch }}.zip"
+                # zip -ry preserves Unix permissions (execute bit) and symlinks.
+                # Standard zip avoids the Archive Utility "file can't be found"
+                # error caused by ditto's proprietary format inside GitHub's
+                # artifact zip wrapper.
+                zip -ry \
+                  "ScoreScrape-Bridge-${{ matrix.os }}-${{ matrix.arch }}.zip" \
+                  "$DEST"
                 break
               fi
             done
